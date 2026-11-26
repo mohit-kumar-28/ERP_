@@ -1,0 +1,14 @@
+# Root gitignore
+school-erp/node_modules/
+school-erp/backend/venv/
+school-erp/backend/.env
+school-erp/frontend/.env
+school-erp/.env
+*.sqlite3
+__pycache__/
+*.pyc
+dist/
+node_modules/
+.venv/
+venv/
+.env
