@@ -85,7 +85,11 @@ class ManagedUserListSerializer(UserSerializer):
                 'student_id': stu.id,
                 'admission_number': stu.admission_number,
                 'roll_number': stu.roll_number,
+                'phone_number': stu.phone_number or obj.phone_number or '',
+                'parent_phone': stu.parent_phone or '',
                 'class_section_id': stu.class_section_id,
+                'class_name': stu.class_section.academic_class.name if stu.class_section else None,
+                'section_name': stu.class_section.name if stu.class_section else None,
                 'class_section': str(stu.class_section) if stu.class_section else 'Unassigned',
                 'status': stu.status,
             }
@@ -94,7 +98,12 @@ class ManagedUserListSerializer(UserSerializer):
             assignments = [
                 {
                     'id': a.id,
+                    'class_id': a.section.academic_class_id,
+                    'class_name': a.section.academic_class.name,
+                    'section_id': a.section_id,
+                    'section_name': a.section.name,
                     'section': str(a.section),
+                    'subject_id': a.subject_id,
                     'subject': a.subject.name,
                 }
                 for a in t.assignments.select_related('section__academic_class', 'subject').all()
@@ -103,6 +112,7 @@ class ManagedUserListSerializer(UserSerializer):
                 'type': 'TEACHER',
                 'teacher_id': t.id,
                 'employee_id': t.employee_id,
+                'phone_number': t.phone_number or obj.phone_number or '',
                 'qualification': t.qualification,
                 'designation': t.designation,
                 'assignments': assignments,
@@ -122,6 +132,7 @@ class ManagedUserListSerializer(UserSerializer):
             return {
                 'type': 'PARENT',
                 'parent_id': p.id,
+                'phone_number': p.phone_number or obj.phone_number or '',
                 'occupation': p.occupation,
                 'children': children,
             }

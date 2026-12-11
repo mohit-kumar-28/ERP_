@@ -13,7 +13,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from academics.models import AcademicYear, Section, Subject, TeacherAssignment
+from academics.models import AcademicYear, Class, Section, Subject, TeacherAssignment
 from parents.models import Parent, StudentParent
 from reports.models import AuditLog
 from students.models import Student
@@ -29,6 +29,16 @@ from .serializers import (
     UserSerializer,
     generate_secure_temp_password,
     generate_unique_username,
+)
+from .validators import (
+    STANDARD_CLASSES,
+    STANDARD_SECTIONS,
+    STANDARD_SUBJECTS,
+    get_or_create_active_academic_year,
+    normalize_phone_number,
+    resolve_class_section,
+    resolve_subject,
+    validate_indian_phone,
 )
 
 
@@ -242,11 +252,43 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
         first_name = (data.get('first_name') or '').strip()
         last_name = (data.get('last_name') or '').strip()
         email = (data.get('email') or '').strip()
-        phone_number = (data.get('phone_number') or '').strip()
+        raw_phone = (data.get('phone_number') or '').strip()
         username = (data.get('username') or '').strip()
 
         if not first_name:
             return Response({'first_name': 'First name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Mandatory phone validation for Teacher, Student, Parent
+        phone_label = f"{role.title()} phone number"
+        try:
+            phone_number = validate_indian_phone(raw_phone, field_label=phone_label)
+        except DjangoValidationError as exc:
+            return Response({'phone_number': exc.message}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Role-specific pre-validations before user creation
+        parent_phone_normalized = ''
+        if role == User.Role.STUDENT:
+            raw_parent_phone = (data.get('parent_phone') or '').strip()
+            try:
+                parent_phone_normalized = validate_indian_phone(raw_parent_phone, field_label='Parent phone number')
+            except DjangoValidationError as exc:
+                return Response({'parent_phone': exc.message}, status=status.HTTP_400_BAD_REQUEST)
+
+            if not data.get('class_section_id') and not (data.get('class_name') or '').strip():
+                return Response({'class_name': 'Class selection is required for student accounts.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if role == User.Role.PARENT:
+            if Parent.objects.filter(phone_number=phone_number).exists() or User.objects.filter(role=User.Role.PARENT, phone_number=phone_number).exists():
+                return Response(
+                    {'phone_number': 'A parent account with this phone number already exists.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            student_ids = data.get('student_ids') or []
+            if not isinstance(student_ids, list) or len(student_ids) == 0:
+                return Response(
+                    {'student_ids': 'Please select at least one student to link with this parent account.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
         if email and User.objects.filter(email__iexact=email).exists():
             return Response({'email': 'A user with this email address already exists.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -288,7 +330,7 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
                     must_change_password=True,
                 )
 
-                active_ay = AcademicYear.objects.filter(is_active=True).first()
+                active_ay = get_or_create_active_academic_year()
 
                 if role == User.Role.TEACHER:
                     emp_id = (data.get('employee_id') or '').strip()
@@ -305,9 +347,36 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
                         phone_number=phone_number,
                         address=(data.get('address') or '').strip(),
                     )
+                    # Multi-class independent per-class subject assignments
+                    class_subject_assignments = data.get('class_subject_assignments') or []
+                    for item in class_subject_assignments:
+                        sec = resolve_class_section(
+                            class_section_id=item.get('section_id'),
+                            class_name=item.get('class_name'),
+                            section_name=item.get('section_name') or 'A',
+                            academic_year=active_ay,
+                        )
+                        if not sec:
+                            raise ValueError('Invalid class or section in teacher assignments.')
+                        subj_list = item.get('subjects') or []
+                        for subj_entry in subj_list:
+                            subj_obj = (
+                                resolve_subject(subject_id=subj_entry)
+                                if isinstance(subj_entry, int) or (isinstance(subj_entry, str) and subj_entry.isdigit())
+                                else resolve_subject(subject_name=str(subj_entry))
+                            )
+                            if subj_obj:
+                                TeacherAssignment.objects.get_or_create(
+                                    teacher=teacher,
+                                    section=sec,
+                                    subject=subj_obj,
+                                    academic_year=active_ay,
+                                )
+
+                    # Backward-compatible single section_id + subject_id
                     section_id = data.get('section_id')
                     subject_id = data.get('subject_id')
-                    if section_id and subject_id and active_ay:
+                    if section_id and subject_id:
                         TeacherAssignment.objects.get_or_create(
                             teacher=teacher,
                             section_id=section_id,
@@ -323,16 +392,25 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
                         raise ValueError(f"Admission number '{adm_no}' already exists.")
                     dob = data.get('date_of_birth') or date(2012, 1, 1)
                     gender = (data.get('gender') or Student.Gender.OTHER).upper()
-                    class_section_id = data.get('class_section_id') or None
+                    sec_obj = resolve_class_section(
+                        class_section_id=data.get('class_section_id'),
+                        class_name=data.get('class_name'),
+                        section_name=data.get('section_name') or 'A',
+                        academic_year=active_ay,
+                    )
+                    if not sec_obj:
+                        raise ValueError('Valid class and section are required for student creation.')
                     Student.objects.create(
                         user=new_user,
                         admission_number=adm_no,
                         roll_number=(data.get('roll_number') or '').strip() or None,
                         date_of_birth=dob,
                         gender=gender,
+                        phone_number=phone_number,
+                        parent_phone=parent_phone_normalized,
                         address=(data.get('address') or '').strip(),
-                        class_section_id=class_section_id,
-                        academic_year_id=data.get('academic_year_id') or (active_ay.id if active_ay else None),
+                        class_section=sec_obj,
+                        academic_year_id=data.get('academic_year_id') or active_ay.id,
                         status=Student.Status.ACTIVE,
                     )
 
@@ -349,6 +427,11 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
                         stu = Student.objects.filter(id=sid).first()
                         if not stu:
                             raise ValueError(f"Linked student ID {sid} does not exist.")
+                        stu_parent_phone = normalize_phone_number(stu.parent_phone)
+                        if not stu_parent_phone or stu_parent_phone != phone_number:
+                            raise ValueError(
+                                f"Parent phone number ({phone_number}) does not match the parent phone number stored for student {stu.admission_number}."
+                            )
                         StudentParent.objects.get_or_create(
                             student=stu,
                             parent=parent,
@@ -496,24 +579,90 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
             'password_generated': was_generated,
         })
 
+    @action(detail=False, methods=['get'], url_path='catalog')
+    def catalog(self, request):
+        """Returns standard + configured classes, sections, subjects, and students for account creation."""
+        db_classes = [
+            {
+                'id': c.id,
+                'name': c.name,
+                'sections': [{'id': s.id, 'name': s.name} for s in c.sections.all()],
+            }
+            for c in Class.objects.prefetch_related('sections').all()
+        ]
+        db_subjects = [{'id': s.id, 'name': s.name, 'subject_code': s.subject_code} for s in Subject.objects.all()]
+        students = [
+            {
+                'id': st.id,
+                'admission_number': st.admission_number,
+                'full_name': st.user.get_full_name() or st.user.username,
+                'class_section': str(st.class_section) if st.class_section else 'Unassigned',
+                'parent_phone': st.parent_phone or '',
+            }
+            for st in Student.objects.select_related('user', 'class_section__academic_class').filter(status=Student.Status.ACTIVE).order_by('admission_number')
+        ]
+        return Response({
+            'standard_classes': STANDARD_CLASSES,
+            'standard_sections': STANDARD_SECTIONS,
+            'standard_subjects': [name for name, _ in STANDARD_SUBJECTS],
+            'classes': db_classes,
+            'subjects': db_subjects,
+            'students': students,
+        })
+
     @action(detail=True, methods=['post'], url_path='assign-teacher')
     def assign_teacher(self, request, pk=None):
         target = self.get_object()
         if target.role != User.Role.TEACHER or not hasattr(target, 'teacher_profile'):
             return Response({'detail': 'Target user is not a Teacher.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        ay_id = request.data.get('academic_year_id')
+        ay = AcademicYear.objects.filter(id=ay_id).first() if ay_id else get_or_create_active_academic_year()
+        teacher = target.teacher_profile
+
+        class_subject_assignments = request.data.get('class_subject_assignments')
+        if isinstance(class_subject_assignments, list):
+            if request.data.get('replace', False):
+                TeacherAssignment.objects.filter(teacher=teacher, academic_year=ay).delete()
+            created_count = 0
+            with transaction.atomic():
+                for item in class_subject_assignments:
+                    sec = resolve_class_section(
+                        class_section_id=item.get('section_id'),
+                        class_name=item.get('class_name'),
+                        section_name=item.get('section_name') or 'A',
+                        academic_year=ay,
+                    )
+                    if not sec:
+                        return Response({'detail': 'Valid class or section is required.'}, status=status.HTTP_400_BAD_REQUEST)
+                    for subj_entry in (item.get('subjects') or []):
+                        subj_obj = (
+                            resolve_subject(subject_id=subj_entry)
+                            if isinstance(subj_entry, int) or (isinstance(subj_entry, str) and subj_entry.isdigit())
+                            else resolve_subject(subject_name=str(subj_entry))
+                        )
+                        if subj_obj:
+                            _, created = TeacherAssignment.objects.get_or_create(
+                                teacher=teacher, section=sec, subject=subj_obj, academic_year=ay
+                            )
+                            if created:
+                                created_count += 1
+            AuditLog.objects.create(
+                actor=request.user,
+                action='TEACHER_ASSIGNED',
+                model_name='TeacherAssignment',
+                object_id=str(teacher.id),
+                description=f"Updated class-subject assignments for teacher '{target.username}' ({created_count} added)."
+            )
+            return Response(ManagedUserListSerializer(target).data)
+
         section_id = request.data.get('section_id')
         subject_id = request.data.get('subject_id')
-        ay_id = request.data.get('academic_year_id')
         if not section_id or not subject_id:
-            return Response({'detail': 'section_id and subject_id are required.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': 'section_id and subject_id (or class_subject_assignments) are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        ay = AcademicYear.objects.filter(id=ay_id).first() if ay_id else AcademicYear.objects.filter(is_active=True).first()
-        if not ay:
-            return Response({'detail': 'No active Academic Year found.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        assignment, created = TeacherAssignment.objects.get_or_create(
-            teacher=target.teacher_profile,
+        assignment, _ = TeacherAssignment.objects.get_or_create(
+            teacher=teacher,
             section_id=section_id,
             subject_id=subject_id,
             academic_year=ay,
@@ -533,12 +682,16 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
         if target.role != User.Role.STUDENT or not hasattr(target, 'student_profile'):
             return Response({'detail': 'Target user is not a Student.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        section_id = request.data.get('class_section_id')
-        if not section_id or not Section.objects.filter(id=section_id).exists():
-            return Response({'detail': 'Valid class_section_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        sec_obj = resolve_class_section(
+            class_section_id=request.data.get('class_section_id'),
+            class_name=request.data.get('class_name'),
+            section_name=request.data.get('section_name') or 'A',
+        )
+        if not sec_obj:
+            return Response({'detail': 'Valid class and section are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
         stu = target.student_profile
-        stu.class_section_id = section_id
+        stu.class_section = sec_obj
         if 'roll_number' in request.data:
             stu.roll_number = request.data.get('roll_number') or None
         stu.save(update_fields=['class_section', 'roll_number'])
@@ -564,11 +717,17 @@ class PrincipalUserManagementViewSet(viewsets.ModelViewSet):
             return Response({'detail': 'At least one student_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
         parent = target.parent_profile
+        parent_phone_norm = normalize_phone_number(parent.phone_number or target.phone_number)
         with transaction.atomic():
             for idx, sid in enumerate(student_ids):
                 stu = Student.objects.filter(id=sid).first()
                 if not stu:
                     return Response({'detail': f'Student ID {sid} not found.'}, status=status.HTTP_404_NOT_FOUND)
+                if stu.parent_phone and parent_phone_norm and normalize_phone_number(stu.parent_phone) != parent_phone_norm:
+                    return Response(
+                        {'detail': f"Parent phone number does not match the parent phone stored for {stu.admission_number}."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
                 StudentParent.objects.get_or_create(
                     student=stu,
                     parent=parent,

@@ -26,6 +26,8 @@ class Student(models.Model):
     roll_number = models.CharField(max_length=30, blank=True, null=True)
     date_of_birth = models.DateField()
     gender = models.CharField(max_length=10, choices=Gender.choices)
+    phone_number = models.CharField(max_length=20, blank=True, default='')
+    parent_phone = models.CharField(max_length=20, blank=True, default='', db_index=True)
     address = models.TextField(blank=True, null=True)
     admission_date = models.DateField(default=timezone.localdate)
     class_section = models.ForeignKey(
