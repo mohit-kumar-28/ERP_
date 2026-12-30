@@ -1,6 +1,11 @@
 import api from './api';
 
 export const userManagementService = {
+  getCatalog: async () => {
+    const response = await api.get('/accounts/users/catalog/');
+    return response.data;
+  },
+
   getUsers: async (params = {}) => {
     const response = await api.get('/accounts/users/', { params });
     return response.data;

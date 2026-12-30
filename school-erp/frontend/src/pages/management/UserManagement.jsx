@@ -27,12 +27,54 @@ import EmptyState from '../../components/dashboard/EmptyState';
 import { userManagementService } from '../../services/userManagementService';
 import api from '../../services/api';
 
+const DEFAULT_CLASSES = [
+  'Nursery (Nur)',
+  'LKG',
+  'UKG',
+  'Class 1',
+  'Class 2',
+  'Class 3',
+  'Class 4',
+  'Class 5',
+  'Class 6',
+  'Class 7',
+  'Class 8',
+  'Class 9',
+  'Class 10',
+];
+
+const DEFAULT_SECTIONS = ['A', 'B', 'C', 'D'];
+
+const DEFAULT_SUBJECTS = [
+  'English',
+  'Hindi',
+  'Maths',
+  'Science',
+  'SST',
+  'Computer',
+  'GK',
+  'Mother Teacher',
+];
+
 const ROLE_BADGE = {
   PRINCIPAL: 'bg-[#17365D] text-white',
   TEACHER: 'bg-[#245A81]/10 text-[#245A81]',
   STUDENT: 'bg-[#3B82F6]/10 text-[#3B82F6]',
   PARENT: 'bg-emerald-50 text-emerald-700',
 };
+
+function normalizePhone(raw) {
+  if (!raw) return '';
+  let c = String(raw).trim().replace(/[\s\-()]+/g, '');
+  if (c.startsWith('+91') && c.length === 13) c = c.slice(3);
+  else if (c.startsWith('91') && c.length === 12) c = c.slice(2);
+  else if (c.startsWith('0') && c.length === 11) c = c.slice(1);
+  return c;
+}
+
+function isValidIndianPhone(raw) {
+  return /^[6-9]\d{9}$/.test(normalizePhone(raw));
+}
 
 export default function UserManagement() {
   const [users, setUsers] = useState([]);
@@ -41,13 +83,18 @@ export default function UserManagement() {
   const [hasPrev, setHasPrev] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [formError, setFormError] = useState('');
   const [toast, setToast] = useState('');
 
-  // Reference data
-  const [classes, setClasses] = useState([]);
-  const [sections, setSections] = useState([]);
-  const [subjects, setSubjects] = useState([]);
-  const [studentsList, setStudentsList] = useState([]);
+  // Catalog & Reference Data
+  const [catalog, setCatalog] = useState({
+    standard_classes: DEFAULT_CLASSES,
+    standard_sections: DEFAULT_SECTIONS,
+    standard_subjects: DEFAULT_SUBJECTS,
+    classes: [],
+    subjects: [],
+    students: [],
+  });
 
   // Filters
   const [filters, setFilters] = useState({
@@ -60,7 +107,7 @@ export default function UserManagement() {
   });
 
   // Modals
-  const [createRole, setCreateRole] = useState(null); // 'TEACHER' | 'STUDENT' | 'PARENT' | null
+  const [createRole, setCreateRole] = useState(null);
   const [editTarget, setEditTarget] = useState(null);
   const [detailTarget, setDetailTarget] = useState(null);
   const [resetTarget, setResetTarget] = useState(null);
@@ -71,7 +118,6 @@ export default function UserManagement() {
   // One-time temporary credential modal
   const [oneTimeCreds, setOneTimeCreds] = useState(null);
   const [copiedField, setCopiedField] = useState('');
-
   const [submitting, setSubmitting] = useState(false);
 
   // Create form state
@@ -87,14 +133,15 @@ export default function UserManagement() {
     employee_id: '',
     qualification: 'B.Ed',
     designation: 'Teacher',
-    section_id: '',
-    subject_id: '',
+    class_subject_assignments: [], // [{ class_name, section_name, subjects: [] }]
     // Student
     admission_number: '',
     roll_number: '',
     date_of_birth: '2012-01-01',
     gender: 'MALE',
-    class_section_id: '',
+    class_name: 'Class 1',
+    section_name: 'A',
+    parent_phone: '',
     // Parent
     occupation: '',
     relationship: 'FATHER',
@@ -103,21 +150,28 @@ export default function UserManagement() {
 
   const [editForm, setEditForm] = useState({});
   const [resetForm, setResetForm] = useState({ generate_temp_password: true, new_password: '' });
-  const [assignForm, setAssignForm] = useState({ section_id: '', subject_id: '', roll_number: '' });
+  const [teacherAssignList, setTeacherAssignList] = useState([]);
+  const [studentAssignForm, setStudentAssignForm] = useState({ class_name: 'Class 1', section_name: 'A', roll_number: '' });
   const [linkForm, setLinkForm] = useState({ student_ids: [], relationship: 'FATHER' });
 
+  const loadCatalog = async () => {
+    try {
+      const data = await userManagementService.getCatalog();
+      setCatalog({
+        standard_classes: data.standard_classes || DEFAULT_CLASSES,
+        standard_sections: data.standard_sections || DEFAULT_SECTIONS,
+        standard_subjects: data.standard_subjects || DEFAULT_SUBJECTS,
+        classes: data.classes || [],
+        subjects: data.subjects || [],
+        students: data.students || [],
+      });
+    } catch {
+      // Keep default constants if catalog request fails
+    }
+  };
+
   useEffect(() => {
-    Promise.all([
-      api.get('/academics/classes/').catch(() => ({ data: [] })),
-      api.get('/academics/sections/').catch(() => ({ data: [] })),
-      api.get('/academics/subjects/').catch(() => ({ data: [] })),
-      api.get('/students/', { params: { page_size: 200 } }).catch(() => ({ data: [] })),
-    ]).then(([cRes, sRes, subRes, stuRes]) => {
-      setClasses(cRes.data?.results || cRes.data || []);
-      setSections(sRes.data?.results || sRes.data || []);
-      setSubjects(subRes.data?.results || subRes.data || []);
-      setStudentsList(stuRes.data?.results || stuRes.data || []);
-    });
+    loadCatalog();
   }, []);
 
   const loadUsers = async () => {
@@ -155,8 +209,42 @@ export default function UserManagement() {
     setTimeout(() => setCopiedField(''), 2000);
   };
 
+  // Dynamic sections for a selected class name
+  const getSectionsForClass = (className) => {
+    const dbClass = catalog.classes.find((c) => c.name.toLowerCase() === (className || '').toLowerCase());
+    const dbSecNames = dbClass?.sections?.map((s) => s.name) || [];
+    const merged = [...dbSecNames];
+    catalog.standard_sections.forEach((sec) => {
+      if (!merged.some((m) => m.toLowerCase() === sec.toLowerCase())) {
+        merged.push(sec);
+      }
+    });
+    return merged;
+  };
+
+  const allClassOptions = (() => {
+    const merged = [...catalog.standard_classes];
+    catalog.classes.forEach((c) => {
+      if (!merged.some((m) => m.toLowerCase() === c.name.toLowerCase())) {
+        merged.push(c.name);
+      }
+    });
+    return merged;
+  })();
+
+  const allSubjectOptions = (() => {
+    const merged = [...catalog.standard_subjects];
+    catalog.subjects.forEach((s) => {
+      if (!merged.some((m) => m.toLowerCase() === s.name.toLowerCase())) {
+        merged.push(s.name);
+      }
+    });
+    return merged;
+  })();
+
   const openCreateModal = (role) => {
     setCreateRole(role);
+    setFormError('');
     setError('');
     setCreateForm({
       username: '',
@@ -169,23 +257,116 @@ export default function UserManagement() {
       employee_id: '',
       qualification: 'B.Ed',
       designation: 'Teacher',
-      section_id: '',
-      subject_id: '',
+      class_subject_assignments: [],
       admission_number: '',
       roll_number: '',
       date_of_birth: '2012-01-01',
       gender: 'MALE',
-      class_section_id: '',
+      class_name: 'Class 1',
+      section_name: 'A',
+      parent_phone: '',
       occupation: '',
       relationship: 'FATHER',
       student_ids: [],
     });
   };
 
+  const toggleTeacherClass = (className, isModalAssign = false) => {
+    const updater = (prevList) => {
+      const exists = prevList.some((item) => item.class_name === className);
+      if (exists) {
+        return prevList.filter((item) => item.class_name !== className);
+      }
+      const defaultSec = getSectionsForClass(className)[0] || 'A';
+      return [...prevList, { class_name: className, section_name: defaultSec, subjects: [] }];
+    };
+
+    if (isModalAssign) {
+      setTeacherAssignList((prev) => updater(prev));
+    } else {
+      setCreateForm((prev) => ({
+        ...prev,
+        class_subject_assignments: updater(prev.class_subject_assignments),
+      }));
+    }
+  };
+
+  const toggleTeacherClassSubject = (className, subjectName, isModalAssign = false) => {
+    const updater = (prevList) =>
+      prevList.map((item) => {
+        if (item.class_name !== className) return item;
+        const hasSubj = item.subjects.includes(subjectName);
+        return {
+          ...item,
+          subjects: hasSubj
+            ? item.subjects.filter((s) => s !== subjectName)
+            : [...item.subjects, subjectName],
+        };
+      });
+
+    if (isModalAssign) {
+      setTeacherAssignList((prev) => updater(prev));
+    } else {
+      setCreateForm((prev) => ({
+        ...prev,
+        class_subject_assignments: updater(prev.class_subject_assignments),
+      }));
+    }
+  };
+
+  const updateTeacherClassSection = (className, sectionName, isModalAssign = false) => {
+    const updater = (prevList) =>
+      prevList.map((item) => (item.class_name === className ? { ...item, section_name: sectionName } : item));
+    if (isModalAssign) {
+      setTeacherAssignList((prev) => updater(prev));
+    } else {
+      setCreateForm((prev) => ({
+        ...prev,
+        class_subject_assignments: updater(prev.class_subject_assignments),
+      }));
+    }
+  };
+
   const handleCreateSubmit = async (e) => {
     e.preventDefault();
-    setSubmitting(true);
+    setFormError('');
     setError('');
+
+    // Frontend validations
+    if (!isValidIndianPhone(createForm.phone_number)) {
+      setFormError(`Please enter a valid 10-digit ${createRole.toLowerCase()} phone number (starting with 6-9).`);
+      return;
+    }
+
+    if (createRole === 'STUDENT') {
+      if (!isValidIndianPhone(createForm.parent_phone)) {
+        setFormError('Please enter a valid 10-digit Parent Phone Number (starting with 6-9).');
+        return;
+      }
+      if (!createForm.class_name || !createForm.section_name) {
+        setFormError('Please select both Class and Section for the student.');
+        return;
+      }
+    }
+
+    if (createRole === 'PARENT') {
+      if (createForm.student_ids.length === 0) {
+        setFormError('Please select at least one student to link with this parent account.');
+        return;
+      }
+      const normParentPhone = normalizePhone(createForm.phone_number);
+      for (const sid of createForm.student_ids) {
+        const stu = catalog.students.find((s) => String(s.id) === String(sid));
+        if (!stu || !stu.parent_phone || normalizePhone(stu.parent_phone) !== normParentPhone) {
+          setFormError(
+            `Parent phone number (${normParentPhone}) does not match the stored parent phone number for ${stu?.full_name || 'selected student'}.`
+          );
+          return;
+        }
+      }
+    }
+
+    setSubmitting(true);
     try {
       const payload = {
         role: createRole,
@@ -193,7 +374,7 @@ export default function UserManagement() {
         first_name: createForm.first_name.trim(),
         last_name: createForm.last_name.trim(),
         email: createForm.email.trim(),
-        phone_number: createForm.phone_number.trim(),
+        phone_number: normalizePhone(createForm.phone_number),
         generate_temp_password: createForm.generate_temp_password,
         initial_password: createForm.generate_temp_password ? '' : createForm.initial_password,
       };
@@ -201,16 +382,15 @@ export default function UserManagement() {
         payload.employee_id = createForm.employee_id.trim();
         payload.qualification = createForm.qualification.trim();
         payload.designation = createForm.designation.trim();
-        if (createForm.section_id && createForm.subject_id) {
-          payload.section_id = Number(createForm.section_id);
-          payload.subject_id = Number(createForm.subject_id);
-        }
+        payload.class_subject_assignments = createForm.class_subject_assignments;
       } else if (createRole === 'STUDENT') {
         payload.admission_number = createForm.admission_number.trim();
         payload.roll_number = createForm.roll_number.trim();
         payload.date_of_birth = createForm.date_of_birth;
         payload.gender = createForm.gender;
-        if (createForm.class_section_id) payload.class_section_id = Number(createForm.class_section_id);
+        payload.class_name = createForm.class_name;
+        payload.section_name = createForm.section_name;
+        payload.parent_phone = normalizePhone(createForm.parent_phone);
       } else if (createRole === 'PARENT') {
         payload.occupation = createForm.occupation.trim();
         payload.relationship = createForm.relationship;
@@ -225,10 +405,10 @@ export default function UserManagement() {
         temporary_password: created.temporary_password,
         full_name: created.full_name,
       });
-      loadUsers();
+      await Promise.all([loadUsers(), loadCatalog()]);
     } catch (err) {
       const d = err.response?.data;
-      setError(typeof d === 'string' ? d : d?.detail || Object.values(d || {}).flat().join(' ') || 'Account creation failed.');
+      setFormError(typeof d === 'string' ? d : d?.detail || Object.values(d || {}).flat().join(' ') || 'Account creation failed.');
     } finally {
       setSubmitting(false);
     }
@@ -299,17 +479,32 @@ export default function UserManagement() {
     }
   };
 
+  const openAssignTeacherModal = (u) => {
+    setAssignTeacherTarget(u);
+    const grouped = {};
+    (u.profile_summary?.assignments || []).forEach((a) => {
+      const cls = a.class_name || a.section;
+      if (!grouped[cls]) {
+        grouped[cls] = { class_name: cls, section_name: a.section_name || 'A', subjects: [] };
+      }
+      if (!grouped[cls].subjects.includes(a.subject)) {
+        grouped[cls].subjects.push(a.subject);
+      }
+    });
+    setTeacherAssignList(Object.values(grouped));
+  };
+
   const handleAssignTeacherSubmit = async (e) => {
     e.preventDefault();
     setSubmitting(true);
     try {
       await userManagementService.assignTeacher(assignTeacherTarget.id, {
-        section_id: Number(assignForm.section_id),
-        subject_id: Number(assignForm.subject_id),
+        class_subject_assignments: teacherAssignList,
+        replace: true,
       });
       setAssignTeacherTarget(null);
-      showToast('Teacher assigned to class and subject.');
-      loadUsers();
+      showToast('Teacher class-subject assignments updated.');
+      await Promise.all([loadUsers(), loadCatalog()]);
     } catch (err) {
       setError(err.response?.data?.detail || 'Assignment failed.');
     } finally {
@@ -322,12 +517,13 @@ export default function UserManagement() {
     setSubmitting(true);
     try {
       await userManagementService.assignStudentClass(assignStudentTarget.id, {
-        class_section_id: Number(assignForm.section_id),
-        roll_number: assignForm.roll_number,
+        class_name: studentAssignForm.class_name,
+        section_name: studentAssignForm.section_name,
+        roll_number: studentAssignForm.roll_number,
       });
       setAssignStudentTarget(null);
       showToast('Student assigned to class section.');
-      loadUsers();
+      await Promise.all([loadUsers(), loadCatalog()]);
     } catch (err) {
       setError(err.response?.data?.detail || 'Class assignment failed.');
     } finally {
@@ -353,11 +549,86 @@ export default function UserManagement() {
     }
   };
 
+  const renderTeacherClassSubjectBuilder = (assignmentsList, isModalAssign = false) => (
+    <div className="space-y-3">
+      <div>
+        <label className="block font-bold text-[#1E293B] mb-1.5">
+          Assign Classes (Select multiple classes)
+        </label>
+        <div className="flex flex-wrap gap-1.5 p-2.5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]">
+          {allClassOptions.map((clsName) => {
+            const selected = assignmentsList.some((a) => a.class_name === clsName);
+            return (
+              <button
+                key={clsName}
+                type="button"
+                onClick={() => toggleTeacherClass(clsName, isModalAssign)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                  selected
+                    ? 'bg-[#17365D] text-white border-[#17365D]'
+                    : 'bg-white text-[#475569] border-[#E2E8F0] hover:border-[#245A81]'
+                }`}
+              >
+                {clsName}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {assignmentsList.length > 0 && (
+        <div className="space-y-2.5">
+          <label className="block font-bold text-[#1E293B]">
+            Assign Subjects Per Class (Independent for each class)
+          </label>
+          {assignmentsList.map((item) => (
+            <div key={item.class_name} className="p-3 rounded-xl border border-[#E2E8F0] bg-white space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-[#17365D]">{item.class_name}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-[#64748B]">Section:</span>
+                  <select
+                    value={item.section_name}
+                    onChange={(e) => updateTeacherClassSection(item.class_name, e.target.value, isModalAssign)}
+                    className="px-2 py-1 rounded-lg border border-[#E2E8F0] text-[11px] bg-white"
+                  >
+                    {getSectionsForClass(item.class_name).map((sec) => (
+                      <option key={sec} value={sec}>Section {sec}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {allSubjectOptions.map((subj) => {
+                  const active = item.subjects.includes(subj);
+                  return (
+                    <button
+                      key={subj}
+                      type="button"
+                      onClick={() => toggleTeacherClassSubject(item.class_name, subj, isModalAssign)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#245A81] text-white border-[#245A81]'
+                          : 'bg-[#F8FAFC] text-[#64748B] border-[#E2E8F0] hover:border-[#245A81]'
+                      }`}
+                    >
+                      {subj}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <DashboardLayout>
       <PageHeader
         title="School User & Account Management"
-        subtitle="Create Teacher, Student, and Parent accounts, assign classes, link parents, and manage credentials."
+        subtitle="Create Teacher, Student, and Parent accounts, assign classes & subjects, link parents, and manage credentials."
         breadcrumbs={[{ label: 'Principal' }, { label: 'User Accounts' }]}
         actions={
           <div className="flex flex-wrap gap-2">
@@ -421,7 +692,7 @@ export default function UserManagement() {
             className="px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white"
           >
             <option value="">All Classes</option>
-            {classes.map((c) => (
+            {catalog.classes.map((c) => (
               <option key={c.id} value={c.id}>{c.name}</option>
             ))}
           </select>
@@ -469,7 +740,7 @@ export default function UserManagement() {
                   <tr key={u.id}>
                     <td className="py-3 px-3">
                       <div className="font-bold text-[#1E293B]">{u.full_name}</div>
-                      <div className="text-[11px] text-[#64748B]">@{u.username} {u.email ? `• ${u.email}` : ''}</div>
+                      <div className="text-[11px] text-[#64748B]">@{u.username} {u.phone_number ? `• ${u.phone_number}` : ''}</div>
                     </td>
                     <td className="py-3 px-3">
                       <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${ROLE_BADGE[u.role] || 'bg-slate-100'}`}>
@@ -478,10 +749,22 @@ export default function UserManagement() {
                     </td>
                     <td className="py-3 px-3 text-[#475569]">
                       {u.role === 'STUDENT' && (
-                        <span>{u.profile_summary?.admission_number} • {u.profile_summary?.class_section}</span>
+                        <div>
+                          <div>{u.profile_summary?.admission_number} • {u.profile_summary?.class_section}</div>
+                          {u.profile_summary?.parent_phone && (
+                            <div className="text-[11px] text-[#64748B]">Parent Ph: {u.profile_summary.parent_phone}</div>
+                          )}
+                        </div>
                       )}
                       {u.role === 'TEACHER' && (
-                        <span>{u.profile_summary?.employee_id} • {u.profile_summary?.assignments?.length || 0} assignment(s)</span>
+                        <div>
+                          <div>{u.profile_summary?.employee_id} • {u.profile_summary?.assignments?.length || 0} subject(s)</div>
+                          {u.profile_summary?.assignments?.length > 0 && (
+                            <div className="text-[11px] text-[#64748B] truncate max-w-xs">
+                              {u.profile_summary.assignments.map((a) => `${a.class_name || a.section}: ${a.subject}`).join(' | ')}
+                            </div>
+                          )}
+                        </div>
                       )}
                       {u.role === 'PARENT' && (
                         <span>{u.profile_summary?.children?.length || 0} linked child(ren)</span>
@@ -508,11 +791,8 @@ export default function UserManagement() {
                         </button>
                         {u.role === 'TEACHER' && (
                           <button
-                            onClick={() => {
-                              setAssignTeacherTarget(u);
-                              setAssignForm({ section_id: '', subject_id: '', roll_number: '' });
-                            }}
-                            title="Assign Class & Subject"
+                            onClick={() => openAssignTeacherModal(u)}
+                            title="Assign Classes & Subjects"
                             className="p-1.5 rounded-lg border border-[#E2E8F0] hover:bg-[#F5F7FB] cursor-pointer"
                           >
                             <BookOpen className="w-3.5 h-3.5 text-[#3B82F6]" />
@@ -522,9 +802,9 @@ export default function UserManagement() {
                           <button
                             onClick={() => {
                               setAssignStudentTarget(u);
-                              setAssignForm({
-                                section_id: u.profile_summary?.class_section_id ? String(u.profile_summary.class_section_id) : '',
-                                subject_id: '',
+                              setStudentAssignForm({
+                                class_name: u.profile_summary?.class_name || 'Class 1',
+                                section_name: u.profile_summary?.section_name || 'A',
                                 roll_number: u.profile_summary?.roll_number || '',
                               });
                             }}
@@ -639,6 +919,13 @@ export default function UserManagement() {
               <button onClick={() => setCreateRole(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer"><X className="w-4 h-4" /></button>
             </div>
 
+            {formError && (
+              <div className="mt-3 p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{formError}</span>
+              </div>
+            )}
+
             <form onSubmit={handleCreateSubmit} className="space-y-4 pt-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -658,8 +945,17 @@ export default function UserManagement() {
                   <input type="email" value={createForm.email} onChange={(e) => setCreateForm({ ...createForm, email: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]" />
                 </div>
                 <div>
-                  <label className="block font-bold mb-1">Phone Number</label>
-                  <input type="text" value={createForm.phone_number} onChange={(e) => setCreateForm({ ...createForm, phone_number: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]" />
+                  <label className="block font-bold mb-1">
+                    {createRole === 'STUDENT' ? 'Student Phone Number *' : createRole === 'TEACHER' ? 'Teacher Phone Number *' : 'Parent Phone Number *'}
+                  </label>
+                  <input
+                    required
+                    type="tel"
+                    placeholder="10-digit mobile (e.g. 9876543210)"
+                    value={createForm.phone_number}
+                    onChange={(e) => setCreateForm({ ...createForm, phone_number: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]"
+                  />
                 </div>
 
                 {createRole === 'TEACHER' && (
@@ -673,24 +969,28 @@ export default function UserManagement() {
                       <input type="text" value={createForm.qualification} onChange={(e) => setCreateForm({ ...createForm, qualification: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]" />
                     </div>
                     <div>
-                      <label className="block font-bold mb-1">Assign Section (Optional)</label>
-                      <select value={createForm.section_id} onChange={(e) => setCreateForm({ ...createForm, section_id: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white">
-                        <option value="">None</option>
-                        {sections.map((s) => <option key={s.id} value={s.id}>{s.academic_class_name ? `${s.academic_class_name} - ${s.name}` : s.name}</option>)}
-                      </select>
+                      <label className="block font-bold mb-1">Designation</label>
+                      <input type="text" value={createForm.designation} onChange={(e) => setCreateForm({ ...createForm, designation: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]" />
                     </div>
-                    <div>
-                      <label className="block font-bold mb-1">Assign Subject (Optional)</label>
-                      <select value={createForm.subject_id} onChange={(e) => setCreateForm({ ...createForm, subject_id: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white">
-                        <option value="">None</option>
-                        {subjects.map((sub) => <option key={sub.id} value={sub.id}>{sub.name}</option>)}
-                      </select>
+                    <div className="sm:col-span-2 pt-2 border-t border-[#F1F5F9]">
+                      {renderTeacherClassSubjectBuilder(createForm.class_subject_assignments, false)}
                     </div>
                   </>
                 )}
 
                 {createRole === 'STUDENT' && (
                   <>
+                    <div>
+                      <label className="block font-bold mb-1">Parent Phone Number *</label>
+                      <input
+                        required
+                        type="tel"
+                        placeholder="10-digit parent mobile (for linking)"
+                        value={createForm.parent_phone}
+                        onChange={(e) => setCreateForm({ ...createForm, parent_phone: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]"
+                      />
+                    </div>
                     <div>
                       <label className="block font-bold mb-1">Admission Number (blank = auto)</label>
                       <input type="text" value={createForm.admission_number} onChange={(e) => setCreateForm({ ...createForm, admission_number: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]" />
@@ -708,10 +1008,37 @@ export default function UserManagement() {
                       </select>
                     </div>
                     <div>
-                      <label className="block font-bold mb-1">Class & Section</label>
-                      <select value={createForm.class_section_id} onChange={(e) => setCreateForm({ ...createForm, class_section_id: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white">
-                        <option value="">Unassigned</option>
-                        {sections.map((s) => <option key={s.id} value={s.id}>{s.academic_class_name ? `${s.academic_class_name} - ${s.name}` : s.name}</option>)}
+                      <label className="block font-bold mb-1">Class *</label>
+                      <select
+                        required
+                        value={createForm.class_name}
+                        onChange={(e) => {
+                          const nextClass = e.target.value;
+                          const nextSections = getSectionsForClass(nextClass);
+                          setCreateForm({
+                            ...createForm,
+                            class_name: nextClass,
+                            section_name: nextSections[0] || 'A',
+                          });
+                        }}
+                        className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white"
+                      >
+                        {allClassOptions.map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold mb-1">Section *</label>
+                      <select
+                        required
+                        value={createForm.section_name}
+                        onChange={(e) => setCreateForm({ ...createForm, section_name: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white"
+                      >
+                        {getSectionsForClass(createForm.class_name).map((sec) => (
+                          <option key={sec} value={sec}>Section {sec}</option>
+                        ))}
                       </select>
                     </div>
                   </>
@@ -733,16 +1060,19 @@ export default function UserManagement() {
                       </select>
                     </div>
                     <div className="sm:col-span-2">
-                      <label className="block font-bold mb-1">Link Students (Ctrl+Click for multiple)</label>
+                      <label className="block font-bold mb-1">
+                        Select Student(s) to Link * (Parent phone must match student&apos;s stored Parent Phone)
+                      </label>
                       <select
+                        required
                         multiple
                         value={createForm.student_ids}
                         onChange={(e) => setCreateForm({ ...createForm, student_ids: Array.from(e.target.selectedOptions, (o) => o.value) })}
-                        className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white h-28"
+                        className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white h-32"
                       >
-                        {studentsList.map((st) => (
+                        {catalog.students.map((st) => (
                           <option key={st.id} value={st.id}>
-                            {st.admission_number} — {st.full_name || st.user_full_name || st.username}
+                            {st.admission_number} — {st.full_name} ({st.class_section}) {st.parent_phone ? `[Parent Ph: ${st.parent_phone}]` : '[No Parent Ph]'}
                           </option>
                         ))}
                       </select>
@@ -797,6 +1127,22 @@ export default function UserManagement() {
               <div><strong>Role:</strong> {detailTarget.role}</div>
               <div><strong>Email:</strong> {detailTarget.email || '—'}</div>
               <div><strong>Phone:</strong> {detailTarget.phone_number || '—'}</div>
+              {detailTarget.role === 'STUDENT' && (
+                <>
+                  <div><strong>Class & Section:</strong> {detailTarget.profile_summary?.class_section}</div>
+                  <div><strong>Parent Phone:</strong> {detailTarget.profile_summary?.parent_phone || '—'}</div>
+                </>
+              )}
+              {detailTarget.role === 'TEACHER' && detailTarget.profile_summary?.assignments?.length > 0 && (
+                <div>
+                  <strong>Class & Subject Assignments:</strong>
+                  <ul className="list-disc pl-4 mt-1 space-y-0.5">
+                    {detailTarget.profile_summary.assignments.map((a) => (
+                      <li key={a.id}>{a.section}: {a.subject}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               <div><strong>Account Status:</strong> {detailTarget.is_active ? 'Active' : 'Inactive'}</div>
               <div><strong>Must Change Password:</strong> {detailTarget.must_change_password ? 'Yes (Pending)' : 'No'}</div>
             </div>
@@ -855,23 +1201,23 @@ export default function UserManagement() {
         </div>
       )}
 
-      {/* Assign Teacher Modal */}
+      {/* Assign Teacher Classes & Subjects Modal */}
       {assignTeacherTarget && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl text-xs">
-            <h3 className="text-base font-extrabold text-[#17365D] mb-3">Assign Class & Subject to {assignTeacherTarget.full_name}</h3>
-            <form onSubmit={handleAssignTeacherSubmit} className="space-y-3">
-              <select required value={assignForm.section_id} onChange={(e) => setAssignForm({ ...assignForm, section_id: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white">
-                <option value="">Select Section...</option>
-                {sections.map((s) => <option key={s.id} value={s.id}>{s.academic_class_name ? `${s.academic_class_name} - ${s.name}` : s.name}</option>)}
-              </select>
-              <select required value={assignForm.subject_id} onChange={(e) => setAssignForm({ ...assignForm, subject_id: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white">
-                <option value="">Select Subject...</option>
-                {subjects.map((sub) => <option key={sub.id} value={sub.id}>{sub.name}</option>)}
-              </select>
-              <div className="flex justify-end gap-2 pt-2">
+          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-xl text-xs max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0] mb-4">
+              <h3 className="text-base font-extrabold text-[#17365D]">
+                Assign Classes & Subjects to {assignTeacherTarget.full_name}
+              </h3>
+              <button onClick={() => setAssignTeacherTarget(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <form onSubmit={handleAssignTeacherSubmit} className="space-y-4">
+              {renderTeacherClassSubjectBuilder(teacherAssignList, true)}
+              <div className="flex justify-end gap-2 pt-3 border-t border-[#E2E8F0]">
                 <Button type="button" variant="outline" size="sm" onClick={() => setAssignTeacherTarget(null)}>Cancel</Button>
-                <Button type="submit" variant="primary" size="sm" disabled={submitting}>Assign</Button>
+                <Button type="submit" variant="primary" size="sm" disabled={submitting}>
+                  {submitting ? 'Saving...' : 'Save Assignments'}
+                </Button>
               </div>
             </form>
           </div>
@@ -882,13 +1228,37 @@ export default function UserManagement() {
       {assignStudentTarget && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl text-xs">
-            <h3 className="text-base font-extrabold text-[#17365D] mb-3">Assign Class Section to {assignStudentTarget.full_name}</h3>
+            <h3 className="text-base font-extrabold text-[#17365D] mb-3">Assign Class & Section to {assignStudentTarget.full_name}</h3>
             <form onSubmit={handleAssignStudentSubmit} className="space-y-3">
-              <select required value={assignForm.section_id} onChange={(e) => setAssignForm({ ...assignForm, section_id: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white">
-                <option value="">Select Section...</option>
-                {sections.map((s) => <option key={s.id} value={s.id}>{s.academic_class_name ? `${s.academic_class_name} - ${s.name}` : s.name}</option>)}
-              </select>
-              <input type="text" placeholder="Roll Number (optional)" value={assignForm.roll_number} onChange={(e) => setAssignForm({ ...assignForm, roll_number: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]" />
+              <div>
+                <label className="block font-bold mb-1">Class *</label>
+                <select
+                  required
+                  value={studentAssignForm.class_name}
+                  onChange={(e) => {
+                    const cls = e.target.value;
+                    const secs = getSectionsForClass(cls);
+                    setStudentAssignForm({ ...studentAssignForm, class_name: cls, section_name: secs[0] || 'A' });
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white"
+                >
+                  {allClassOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold mb-1">Section *</label>
+                <select
+                  required
+                  value={studentAssignForm.section_name}
+                  onChange={(e) => setStudentAssignForm({ ...studentAssignForm, section_name: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white"
+                >
+                  {getSectionsForClass(studentAssignForm.class_name).map((sec) => (
+                    <option key={sec} value={sec}>Section {sec}</option>
+                  ))}
+                </select>
+              </div>
+              <input type="text" placeholder="Roll Number (optional)" value={studentAssignForm.roll_number} onChange={(e) => setStudentAssignForm({ ...studentAssignForm, roll_number: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0]" />
               <div className="flex justify-end gap-2 pt-2">
                 <Button type="button" variant="outline" size="sm" onClick={() => setAssignStudentTarget(null)}>Cancel</Button>
                 <Button type="submit" variant="primary" size="sm" disabled={submitting}>Assign</Button>
@@ -917,9 +1287,9 @@ export default function UserManagement() {
                 onChange={(e) => setLinkForm({ ...linkForm, student_ids: Array.from(e.target.selectedOptions, (o) => o.value) })}
                 className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-white h-32"
               >
-                {studentsList.map((st) => (
+                {catalog.students.map((st) => (
                   <option key={st.id} value={st.id}>
-                    {st.admission_number} — {st.full_name || st.user_full_name || st.username}
+                    {st.admission_number} — {st.full_name} ({st.class_section}) {st.parent_phone ? `[Parent Ph: ${st.parent_phone}]` : ''}
                   </option>
                 ))}
               </select>
